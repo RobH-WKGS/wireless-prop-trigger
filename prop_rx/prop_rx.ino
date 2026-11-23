@@ -24,12 +24,15 @@
 //               Lets the actor test the prop in the wings.
 //   GO button   (A1 -> GND). Operator backup: fires cue 1 (MIDI + audio)
 //               when ARMED.
-//   A cue can fire at most once per second (MIN_TRIGGER_GAP_MS), whatever
-//   fires it — prop, GO, or both together never double-fire.
+//   Lockouts are per source: each prop (and GO) can fire at most once per
+//   PER_SOURCE_GAP_MS, so a bouncing button or a repeated packet never
+//   double-fires, but PROP 1 and PROP 2 can fire straight after each other.
+//   GO is also ignored for GO_GUARD_MS after ANY fire, so an operator's
+//   backup press can't double up a prop that has just fired.
 //
 //  Two props: flash prop_tx with TX_NODE_ID 2 (PROP 1) and 3 (PROP 2).
-//  Both fire the same cue; the 1 s limit stops a double fire if both are
-//  pressed together.
+//  Both fire the same cue, independently. With ALLOW_AUDIO_OVERLAP the
+//  second sound mixes over the first instead of cutting it off.
 //
 //  Three plain 5 mm LEDs, each on its own pin through a 220 ohm resistor
 //   SIGNAL 1 (green, D10) / SIGNAL 2 (green, D12) — link to prop 1 / prop 2
@@ -87,6 +90,8 @@
 #define I2S_DATA_PIN   D9          // D9 (GPIO4) -> DAC DIN
 #define AUDIO_DELAY_MS 0           // delay audio to line up with lamps if light lags sound
 #define MAX_CUES       4           // files: /cue1.wav ... /cue4.wav (all the same sample rate)
+#define ALLOW_AUDIO_OVERLAP true   // true = a new cue mixes over one still playing (2 voices)
+                                   // false = a new cue cuts off the one playing
 
 // ---------- Panel ----------------------------------------------------
 #define ARM_PIN        A0
@@ -99,7 +104,9 @@
 #define LED_BRIGHTNESS  120        // 0-255 PWM; lower for a dark backstage
 #define WEAK_RSSI       -90        // dBm; weaker than this = slow blink
 #define TRIGGER_LED_MS 1000        // how long the TRIGGER LED stays lit
-#define MIN_TRIGGER_GAP_MS 1000    // a cue can't fire again within this time
+#define PER_SOURCE_GAP_MS 1000     // the same prop (or GO) can't fire again within this time
+#define GO_GUARD_MS       1000     // GO is ignored this long after ANY fire (backup can't double up)
+#define DISARMED_FLASH_GAP_MS 1000 // rate limit for the disarmed "test" flicker
 
 // ---------- Radio (built in on the Challenger, wired to SPI1) --------
 #define RFM_CS         9           // RFM69HCW_SS
@@ -131,18 +138,32 @@ struct Cue {
   uint32_t dataStart;
   uint32_t dataLen;
 };
+// One playing sound (core 1). Declared up here for the same prototype reason.
+struct Voice {
+  File     f;
+  uint32_t bytesLeft = 0;
+  uint16_t channels = 1;
+  uint32_t startAt = 0;                    // millis() when it becomes audible (AUDIO_DELAY_MS)
+  uint32_t startedAt = 0;                  // for "steal the oldest" when both are busy
+};
 struct NodeState { uint32_t lastHeard; uint8_t lastSeq; uint32_t lastSeqAt; uint16_t battMv; int16_t rssi; };
 NodeState nodes[8];                 // index = sender node id (2..7 used)
 uint32_t noteOffAt[MAX_CUES + 1] = {0};
-uint32_t lastFireAt[MAX_CUES + 1] = {0};
-bool     everFired[MAX_CUES + 1] = {false};
+// Per-source lockout. Index = sender node id (2..7 = props); index 0 = panel GO.
+#define SRC_GO 0
+uint32_t lastFireAt[8] = {0};
+bool     everFired[8]  = {false};
+uint32_t lastAnyFireAt = 0;
+bool     anyFired      = false;
 uint32_t trigLedUntil = 0;
 bool     trigLedFlicker = false;      // false = solid (fired), true = flicker (disarmed press)
 uint32_t lastDisarmedFlash = 0;
 bool     lastGo = HIGH;
 
 // ---------- Shared between cores -------------------------------------
-volatile uint8_t pendingCue = 0;    // written by core 0, cleared by core 1
+// Cue requests: core 0 increments cueReq[cue], core 1 counts them off in cueDone[].
+// (One writer per variable, so two fires a few ms apart can't overwrite each other.)
+volatile uint16_t cueReq[MAX_CUES + 1] = {0};
 volatile bool    audioReady = false;
 volatile bool    toneRequest = false;  // play the 1 kHz test tone (core 1)
 char             audioStatus[512] = "audio: not started";
@@ -193,20 +214,33 @@ void lightTrigger(bool flicker) {
   trigLedUntil  = millis() + TRIGGER_LED_MS;
 }
 
-void fireCue(uint8_t cue, const char *source) {
-  if (cue < 1 || cue > MAX_CUES) return;
+// srcId: sender node id for a prop, SRC_GO for the panel button
+void fireCue(uint8_t cue, uint8_t srcId, const char *source) {
+  if (cue < 1 || cue > MAX_CUES || srcId >= 8) return;
   uint32_t now = millis();
-  // At most one fire per second per cue, from any source
-  if (everFired[cue] && (now - lastFireAt[cue]) < MIN_TRIGGER_GAP_MS) {
-    Serial.printf("[%lu] cue %u from %s ignored (fired %lu ms ago)\n", now, cue, source, now - lastFireAt[cue]);
+  // Per-source lockout: the same prop (or GO) can't fire twice within PER_SOURCE_GAP_MS
+  if (everFired[srcId] && (now - lastFireAt[srcId]) < PER_SOURCE_GAP_MS) {
+    Serial.printf("[%lu] cue %u from %s ignored (this source fired %lu ms ago)\n", now, cue, source, now - lastFireAt[srcId]);
     return;
   }
-  everFired[cue]  = true;
-  lastFireAt[cue] = now;
+  // GO guard: backup GO is ignored just after any fire
+  if (srcId == SRC_GO && anyFired && (now - lastAnyFireAt) < GO_GUARD_MS) {
+    Serial.printf("[%lu] GO ignored (a cue fired %lu ms ago)\n", now, now - lastAnyFireAt);
+    return;
+  }
+  everFired[srcId]  = true;
+  lastFireAt[srcId] = now;
+  anyFired = true;
+  lastAnyFireAt = now;
   uint8_t note = MIDI_BASE_NOTE + cue - 1;
+  // Note still held from a fire moments ago? Close it first so Titan sees a fresh press.
+  if (noteOffAt[cue]) {
+    if (SEND_NOTE_OFF) midiNote(false, note, 0);
+    noteOffAt[cue] = 0;
+  }
   midiNote(true, note, 127);
   noteOffAt[cue] = now + NOTE_LENGTH_MS;
-  if (ENABLE_AUDIO) pendingCue = cue;
+  if (ENABLE_AUDIO) cueReq[cue] = cueReq[cue] + 1;
   lightTrigger(false);
   Serial.printf("[%lu] FIRE cue %u (note %u) from %s\n", now, cue, note, source);
 }
@@ -229,10 +263,10 @@ void handlePacket(uint16_t sender, const Packet &p, int16_t rssi) {
   bool armed = isArmed();
   if (armed) {
     char src[32]; snprintf(src, sizeof(src), "PROP %u (node %u, RSSI %d)", sender == PROP2_NODE ? 2 : 1, sender, rssi);
-    fireCue(p.cue, src);
+    fireCue(p.cue, (uint8_t)sender, src);
   } else {
-    // same 1-per-second limit applies to the test flash
-    if (now - lastDisarmedFlash >= MIN_TRIGGER_GAP_MS) {
+    // rate-limit the disarmed test flash
+    if (now - lastDisarmedFlash >= DISARMED_FLASH_GAP_MS) {
       lastDisarmedFlash = now;
       lightTrigger(true);
     }
@@ -359,9 +393,9 @@ void loop() {
   // Operator backup GO button (always live)
   bool g = digitalRead(GO_PIN);
   if (g == LOW && lastGo == HIGH) {
-    if (isArmed()) fireCue(1, "panel GO");               // fireCue enforces the 1 s limit
+    if (isArmed()) fireCue(1, SRC_GO, "panel GO");       // fireCue enforces the lockouts
     else {
-      if (millis() - lastDisarmedFlash >= MIN_TRIGGER_GAP_MS) {
+      if (millis() - lastDisarmedFlash >= DISARMED_FLASH_GAP_MS) {
         lastDisarmedFlash = millis();
         lightTrigger(true);                              // same flicker as a disarmed prop press
       }
@@ -403,10 +437,15 @@ void loop() {
 Cue cues[MAX_CUES + 1];
 I2S i2s(OUTPUT);
 uint32_t audioRate = 44100;
-File playing;
-uint32_t bytesLeft = 0;
-uint16_t playChannels = 1;
-uint8_t  blockBuf[1024];
+
+// Up to two sounds at once (two props fired close together). Each voice
+// streams its own WAV; they're summed and clipped to 16 bit.
+#define MAX_VOICES (ALLOW_AUDIO_OVERLAP ? 2 : 1)
+#define MIX_FRAMES 128                     // frames mixed per pass (~3 ms at 44.1 kHz)
+Voice    voices[2];
+uint16_t cueDone[MAX_CUES + 1] = {0};
+int16_t  voiceBuf[MIX_FRAMES * 2];
+int32_t  mixL[MIX_FRAMES], mixR[MIX_FRAMES];
 
 bool parseWav(File &f, Cue &c) {
   uint8_t h[12];
@@ -499,55 +538,100 @@ void setup1() {
   if (digitalRead(GO_PIN) == LOW && digitalRead(ARM_PIN) == LOW) toneRequest = true;  // ARMED + GO held at power-up = test tone
 }
 
+bool anyCuePending() {
+  for (int c = 1; c <= MAX_CUES; c++) if (cueReq[c] != cueDone[c]) return true;
+  return false;
+}
+
+void stopVoice(Voice &v) {
+  v.bytesLeft = 0;
+  if (v.f) v.f.close();
+}
+
+void startCue(uint8_t cue) {
+  if (cue > MAX_CUES || !cues[cue].present) return;
+  int slot = -1;
+  if (!ALLOW_AUDIO_OVERLAP) {
+    stopVoice(voices[0]);                    // new cue cuts off the old one
+    slot = 0;
+  } else {
+    for (int i = 0; i < MAX_VOICES; i++) if (!voices[i].bytesLeft) { slot = i; break; }
+    if (slot < 0) {                          // both busy: replace the one that started first
+      slot = (int32_t)(voices[0].startedAt - voices[1].startedAt) <= 0 ? 0 : 1;
+      stopVoice(voices[slot]);
+    }
+  }
+  Voice &v = voices[slot];
+  char name[16]; snprintf(name, sizeof(name), "/cue%u.wav", cue);
+  v.f = LittleFS.open(name, "r");
+  if (!v.f) return;
+  v.f.seek(cues[cue].dataStart);
+  v.bytesLeft = cues[cue].dataLen;
+  v.channels  = cues[cue].channels;
+  v.startedAt = millis();
+  v.startAt   = v.startedAt + AUDIO_DELAY_MS;
+}
+
 void loop1() {
-  if (!audioReady) { pendingCue = 0; delay(5); return; }
+  if (!audioReady) {                         // no audio: just keep the request counters in step
+    for (int c = 1; c <= MAX_CUES; c++) cueDone[c] = cueReq[c];
+    delay(5);
+    return;
+  }
 
   if (toneRequest) {                       // 2 s, 1 kHz, about -6 dBFS, both channels
     toneRequest = false;
-    bytesLeft = 0;
-    if (playing) playing.close();
+    for (int i = 0; i < MAX_VOICES; i++) stopVoice(voices[i]);
     uint32_t total = audioRate * 2;
     uint32_t phase = 0, step = (uint32_t)((1000.0 * 4294967296.0) / audioRate);
     for (uint32_t i = 0; i < total; i++) {
       int16_t v = (int16_t)(16000.0f * sinf(phase * (6.2831853f / 4294967296.0f)));
       i2s.write16(v, v);
       phase += step;
-      if (pendingCue) break;                 // a real cue interrupts the test tone
+      if (anyCuePending()) break;            // a real cue interrupts the test tone
     }
   }
 
-  uint8_t cue = pendingCue;
-  if (cue) {
-    pendingCue = 0;
-    if (cue <= MAX_CUES && cues[cue].present) {
-      uint32_t startAt = millis() + AUDIO_DELAY_MS;
-      while ((int32_t)(millis() - startAt) < 0) i2s.write16(0, 0);
-      if (playing) playing.close();
-      char name[16]; snprintf(name, sizeof(name), "/cue%u.wav", cue);
-      playing = LittleFS.open(name, "r");
-      if (playing) {
-        playing.seek(cues[cue].dataStart);
-        bytesLeft    = cues[cue].dataLen;
-        playChannels = cues[cue].channels;
-      }
-    }
+  // Start any newly requested cues (several can arrive between passes)
+  for (int c = 1; c <= MAX_CUES; c++) {
+    uint16_t req = cueReq[c];
+    while (cueDone[c] != req) { cueDone[c]++; startCue(c); }
   }
 
-  if (bytesLeft && playing) {
-    size_t want = bytesLeft < sizeof(blockBuf) ? bytesLeft : sizeof(blockBuf);
-    size_t got  = playing.read(blockBuf, want);
-    if (got == 0) { bytesLeft = 0; playing.close(); return; }
-    bytesLeft -= got;
-    int16_t *s = (int16_t *)blockBuf;
-    size_t samples = got / 2;
-    if (playChannels == 1) {
-      for (size_t i = 0; i < samples; i++) i2s.write16(s[i], s[i]);
-    } else {
-      for (size_t i = 0; i + 1 < samples; i += 2) i2s.write16(s[i], s[i + 1]);
-    }
-    if (!bytesLeft) playing.close();
-  } else {
+  bool active = false;
+  for (int i = 0; i < MAX_VOICES; i++) if (voices[i].bytesLeft) active = true;
+  if (!active) {
     // Idle: keep clocking silence so the next cue starts instantly.
     for (int i = 0; i < 64; i++) i2s.write16(0, 0);
+    return;
+  }
+
+  // Mix one block from every playing voice
+  memset(mixL, 0, sizeof(mixL));
+  memset(mixR, 0, sizeof(mixR));
+  uint32_t now = millis();
+  for (int vi = 0; vi < MAX_VOICES; vi++) {
+    Voice &v = voices[vi];
+    if (!v.bytesLeft || !v.f) continue;
+    if ((int32_t)(now - v.startAt) < 0) continue;      // still in its AUDIO_DELAY_MS: silent
+    uint32_t frameBytes = 2u * v.channels;
+    uint32_t want = (uint32_t)MIX_FRAMES * frameBytes;
+    if (want > v.bytesLeft) want = v.bytesLeft - (v.bytesLeft % frameBytes);
+    size_t got = want ? v.f.read((uint8_t *)voiceBuf, want) : 0;
+    size_t frames = got / frameBytes;
+    if (frames == 0) { stopVoice(v); continue; }
+    v.bytesLeft -= got;
+    if (v.channels == 1) {
+      for (size_t i = 0; i < frames; i++) { mixL[i] += voiceBuf[i]; mixR[i] += voiceBuf[i]; }
+    } else {
+      for (size_t i = 0; i < frames; i++) { mixL[i] += voiceBuf[2 * i]; mixR[i] += voiceBuf[2 * i + 1]; }
+    }
+    if (!v.bytesLeft) stopVoice(v);
+  }
+  for (int i = 0; i < MIX_FRAMES; i++) {
+    int32_t l = mixL[i], r = mixR[i];
+    if (l > 32767) l = 32767; else if (l < -32768) l = -32768;   // two loud sounds summed: clip, don't wrap
+    if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+    i2s.write16((int16_t)l, (int16_t)r);
   }
 }

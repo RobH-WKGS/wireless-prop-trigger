@@ -17,7 +17,9 @@ Every unit uses the same board, the **iLabs Challenger RP2040 SubGHz 868 MHz**. 
 - **Latency:** press to MIDI and audio is typically under 20 ms. Titan to DMX to fixtures then adds its own delay. `AUDIO_DELAY_MS` lets you hold the sound back to match the lamps if needed.
 - **Heartbeat:** the prop reports once a second, with battery voltage. The receiver's **SIGNAL** LED tells you it's alive *before* the scene.
 - **Trigger feedback:** the receiver's **TRIGGER** LED lights for 1 second every time the prop is pressed.
-- **Rate limit:** a cue fires at most **once per second**. The prop won't send faster than that, and the receiver ignores anything sooner too, including the prop and GO pressed together.
+- **Rate limit (per prop):** each prop can fire at most **once per second**, so a bouncing button can't double-fire. The prop won't send faster than that, and the receiver enforces it too (`PER_SOURCE_GAP_MS`). The two props are **independent**: prop 2 can fire straight after prop 1.
+- **GO guard:** the receiver's GO button is ignored for 1 s after *any* fire (`GO_GUARD_MS`), so an operator's backup press can't double up a prop that just fired.
+- **Overlapping sound:** if a second cue fires while the first sound is still playing, the two are mixed together (`ALLOW_AUDIO_OVERLAP`). Set it `false` to have the new cue cut the old one off instead.
 - **Safety:** with the receiver's ARM switch **off, nothing goes to Titan or the sound desk**: not the props, not the GO button, not the test commands. Presses just flicker the TRIGGER LED, so the actor can test a prop in the wings. When armed, the GO button is the operator's backup.
 
 > ⚠️ **Not yet compiled.** I checked the library calls and the board's pin map against their source, but couldn't run the compiler in my environment. Expect possibly a small fix or two on the first compile. Bench-test before rehearsal.
@@ -169,7 +171,7 @@ All three LEDs light for half a second at power-up as a lamp test. All blinking 
    **First upload:** hold **BOOT** while plugging in USB, then pick the UF2 port. After that, normal uploads work.
 
 4. **Change the key.** Set `ENCRYPT_KEY` to your own 16-character string in **both** sketches. Change `NETWORK_ID` too if anyone else on site uses RFM69.
-5. **Two props:** flash the first transmitter with `TX_NODE_ID 2` (**PROP 1**, SIGNAL 1) and the second with `TX_NODE_ID 3` (**PROP 2**, SIGNAL 2). Leave `CUE_NUMBER 1` on both so they fire the same effect. If both are pressed within a second, only the first fires. Label the props so they don't get swapped.
+5. **Two props:** flash the first transmitter with `TX_NODE_ID 2` (**PROP 1**, SIGNAL 1) and the second with `TX_NODE_ID 3` (**PROP 2**, SIGNAL 2). Leave `CUE_NUMBER 1` on both so they fire the same effect. Each prop has its own lockout, so both fire even when pressed moments apart, and their sounds overlap. Label the props so they don't get swapped.
 
 ### Sound files
 
@@ -181,7 +183,9 @@ Convert with Audacity (*Export → WAV, signed 16-bit*), or with ffmpeg:
 ffmpeg -i bang.mp3 -ar 44100 -ac 1 -sample_fmt s16 cue1.wav
 ```
 
-Name them exactly `cue1.wav` to `cue4.wav` (lower case); other names are ignored. Put them in a `data/` folder next to `prop_rx.ino`. Then upload them with the **arduino-littlefs-upload** IDE plugin (*Ctrl+Shift+P → "Upload LittleFS to Pico/ESP8266/ESP32"*), with the Serial Monitor closed.
+Name them exactly `cue1.wav` to `cue4.wav` (lower case); other names are ignored.
+
+**Overlap headroom:** when both props fire close together, the two sounds are added. Keep each WAV peaking around **−6 dBFS** (normalise to −6 dB in Audacity) so the mix doesn't clip. Put them in a `data/` folder next to `prop_rx.ino`. Then upload them with the **arduino-littlefs-upload** IDE plugin (*Ctrl+Shift+P → "Upload LittleFS to Pico/ESP8266/ESP32"*), with the Serial Monitor closed.
 
 - **Use the same Flash Size for the sketch upload and the data upload.** The filesystem's position on the flash depends on it. If they differ, or Flash Size is left on the board's default **"8MB (no FS)"**, the receiver finds no files. After changing Flash Size, upload the **sketch and then the data** again.
 - **The data upload always writes the whole filesystem**, whatever size your files are. That's why a small file still takes a while; a 2 MB filesystem uploads much faster than 7 MB.
@@ -222,12 +226,13 @@ Open the Arduino Serial Monitor (any baud rate) with the receiver plugged into t
 2. Switch on prop 1, then prop 2. **SIGNAL 1** and **SIGNAL 2** come on solid. If the wrong one lights, that transmitter has the wrong `TX_NODE_ID`.
 3. With ARM off, press each prop's button. **TRIGGER** flickers for 1 s and nothing fires. The Serial Monitor names the prop and prints its RSSI.
 4. Flip ARM. Press each prop's button in turn, more than a second apart: **TRIGGER** lights solid for 1 s, the MIDI note goes out, the WAV plays, and the Titan cue goes.
-5. Press the prop button twice quickly. Only the first press fires, and the Serial Monitor logs the second as ignored. Wait a second and it fires again.
-6. Press the receiver's **GO** button: the same cue fires. Flip ARM off and press GO again: **TRIGGER** flickers, nothing fires, and the Serial Monitor logs `GO ignored (DISARMED)`.
-7. **Range test in the real room**, with the actor's hand wrapped around the prop, from every position they'll use it. The Serial Monitor shows both props' RSSI every 2 s:
+5. Press one prop's button twice quickly. Only the first press fires (the prop itself drops the second). Wait a second and it fires again.
+6. Press **prop 1 then prop 2** a fraction of a second apart. **Both fire**: two MIDI notes, and the two sounds overlap. The Serial Monitor logs `FIRE cue 1 … from PROP 1` and `… from PROP 2`.
+7. Press the receiver's **GO** button: the same cue fires. Flip ARM off and press GO again: **TRIGGER** flickers, nothing fires, and the Serial Monitor logs `GO ignored (DISARMED)`.
+8. **Range test in the real room**, with the actor's hand wrapped around the prop, from every position they'll use it. The Serial Monitor shows both props' RSSI every 2 s:
    - **-50 to -80 dBm:** comfortable.
    - **Worse than -90 dBm:** move the receiver antenna, reroute the prop antenna, or raise `TX_POWER_DBM` up to 14.
-8. **Lip-sync check.** If the lamps visibly lag the sound, raise `AUDIO_DELAY_MS` in 10 ms steps.
+9. **Lip-sync check.** If the lamps visibly lag the sound, raise `AUDIO_DELAY_MS` in 10 ms steps.
 
 ## Show-day checklist
 
