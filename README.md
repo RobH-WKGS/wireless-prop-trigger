@@ -22,7 +22,7 @@ Every unit uses the same board, the **iLabs Challenger RP2040 SubGHz 868 MHz**. 
 - **GO button:** fires immediately, at most **once every 0.5 s** (`GO_GAP_MS`), measured from *any* fire, so it can't land on top of a prop that fired a moment ago. GO pressed while a sound is playing mixes over it (`ALLOW_AUDIO_OVERLAP`).
 - **Safety:** with the receiver's ARM switch **off, nothing goes to Titan or the sound desk**: not the props, not the GO button, not the test commands. Presses just flicker the TRIGGER LED, so the actor can test a prop in the wings. When armed, the GO button is the operator's backup.
 
-> ⚠️ **Not yet compiled.** I checked the library calls and the board's pin map against their source, but couldn't run the compiler in my environment. Expect possibly a small fix or two on the first compile. Bench-test before rehearsal.
+> Both sketches compile cleanly (arduino-pico 6.3.2). Still bench-test the whole system before rehearsal.
 
 ---
 
