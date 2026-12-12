@@ -24,15 +24,21 @@
 //               Lets the actor test the prop in the wings.
 //   GO button   (A1 -> GND). Operator backup: fires cue 1 (MIDI + audio)
 //               when ARMED.
-//   Lockouts are per source: each prop (and GO) can fire at most once per
-//   PER_SOURCE_GAP_MS, so a bouncing button or a repeated packet never
-//   double-fires, but PROP 1 and PROP 2 can fire straight after each other.
-//   GO is also ignored for GO_GUARD_MS after ANY fire, so an operator's
-//   backup press can't double up a prop that has just fired.
+//   Timing rules:
+//   - Each prop fires at most once per PROP_GAP_MS (2 s). A bouncing button
+//     or repeated packet never double-fires.
+//   - If a prop is accepted while an effect is still running (its sound still
+//     playing, or less than QUEUE_MIN_GAP_MS since the last fire), it is
+//     QUEUED and fires as soon as the running effect finishes. One effect can
+//     wait in the queue; a press while it's full is ignored. Disarming clears
+//     the queue. So both props pressed together give two effects, one after
+//     the other.
+//   - GO fires at most once per GO_GAP_MS (0.5 s), measured from ANY fire,
+//     and fires immediately (it doesn't wait for the queue).
 //
 //  Two props: flash prop_tx with TX_NODE_ID 2 (PROP 1) and 3 (PROP 2).
-//  Both fire the same cue, independently. With ALLOW_AUDIO_OVERLAP the
-//  second sound mixes over the first instead of cutting it off.
+//  Both fire the same cue. GO pressed during a playing sound mixes over it
+//  when ALLOW_AUDIO_OVERLAP is true.
 //
 //  Three plain 5 mm LEDs, each on its own pin through a 220 ohm resistor
 //   SIGNAL 1 (green, D10) / SIGNAL 2 (green, D12) — link to prop 1 / prop 2
@@ -104,8 +110,11 @@
 #define LED_BRIGHTNESS  120        // 0-255 PWM; lower for a dark backstage
 #define WEAK_RSSI       -90        // dBm; weaker than this = slow blink
 #define TRIGGER_LED_MS 1000        // how long the TRIGGER LED stays lit
-#define PER_SOURCE_GAP_MS 1000     // the same prop (or GO) can't fire again within this time
-#define GO_GUARD_MS       1000     // GO is ignored this long after ANY fire (backup can't double up)
+#define PROP_GAP_MS       2000     // the same prop can't fire again within this time
+#define GO_GAP_MS          500     // GO can fire at most this often (measured from ANY fire)
+#define QUEUE_MIN_GAP_MS   500     // a queued effect fires at least this long after the previous fire
+#define QUEUE_WAIT_FOR_AUDIO true  // ...and only once the previous sound has finished
+#define QUEUE_MAX_WAIT_MS 15000    // safety: fire the queued effect anyway after this long
 #define DISARMED_FLASH_GAP_MS 1000 // rate limit for the disarmed "test" flicker
 
 // ---------- Radio (built in on the Challenger, wired to SPI1) --------
@@ -149,12 +158,15 @@ struct Voice {
 struct NodeState { uint32_t lastHeard; uint8_t lastSeq; uint32_t lastSeqAt; uint16_t battMv; int16_t rssi; };
 NodeState nodes[8];                 // index = sender node id (2..7 used)
 uint32_t noteOffAt[MAX_CUES + 1] = {0};
-// Per-source lockout. Index = sender node id (2..7 = props); index 0 = panel GO.
-#define SRC_GO 0
+// Per-prop lockout. Index = sender node id (2..7 = props).
 uint32_t lastFireAt[8] = {0};
 bool     everFired[8]  = {false};
 uint32_t lastAnyFireAt = 0;
 bool     anyFired      = false;
+// Queue: one effect can wait for the running one to finish
+uint8_t  queuedCue    = 0;            // 0 = nothing queued
+uint32_t queuedAt     = 0;
+char     queuedSrc[40] = "";
 uint32_t trigLedUntil = 0;
 bool     trigLedFlicker = false;      // false = solid (fired), true = flicker (disarmed press)
 uint32_t lastDisarmedFlash = 0;
@@ -165,6 +177,7 @@ bool     lastGo = HIGH;
 // (One writer per variable, so two fires a few ms apart can't overwrite each other.)
 volatile uint16_t cueReq[MAX_CUES + 1] = {0};
 volatile bool    audioReady = false;
+volatile bool    audioActive = false;  // core 1: a cue sound is playing right now
 volatile bool    toneRequest = false;  // play the 1 kHz test tone (core 1)
 char             audioStatus[512] = "audio: not started";
 
@@ -214,22 +227,9 @@ void lightTrigger(bool flicker) {
   trigLedUntil  = millis() + TRIGGER_LED_MS;
 }
 
-// srcId: sender node id for a prop, SRC_GO for the panel button
-void fireCue(uint8_t cue, uint8_t srcId, const char *source) {
-  if (cue < 1 || cue > MAX_CUES || srcId >= 8) return;
+// Send the cue now: MIDI note, sound, TRIGGER LED. No lockout checks here.
+void doFire(uint8_t cue, const char *source) {
   uint32_t now = millis();
-  // Per-source lockout: the same prop (or GO) can't fire twice within PER_SOURCE_GAP_MS
-  if (everFired[srcId] && (now - lastFireAt[srcId]) < PER_SOURCE_GAP_MS) {
-    Serial.printf("[%lu] cue %u from %s ignored (this source fired %lu ms ago)\n", now, cue, source, now - lastFireAt[srcId]);
-    return;
-  }
-  // GO guard: backup GO is ignored just after any fire
-  if (srcId == SRC_GO && anyFired && (now - lastAnyFireAt) < GO_GUARD_MS) {
-    Serial.printf("[%lu] GO ignored (a cue fired %lu ms ago)\n", now, now - lastAnyFireAt);
-    return;
-  }
-  everFired[srcId]  = true;
-  lastFireAt[srcId] = now;
   anyFired = true;
   lastAnyFireAt = now;
   uint8_t note = MIDI_BASE_NOTE + cue - 1;
@@ -240,9 +240,68 @@ void fireCue(uint8_t cue, uint8_t srcId, const char *source) {
   }
   midiNote(true, note, 127);
   noteOffAt[cue] = now + NOTE_LENGTH_MS;
-  if (ENABLE_AUDIO) cueReq[cue] = cueReq[cue] + 1;
+  if (ENABLE_AUDIO) { cueReq[cue] = cueReq[cue] + 1; audioActive = true; }  // busy until core 1 says otherwise
   lightTrigger(false);
   Serial.printf("[%lu] FIRE cue %u (note %u) from %s\n", now, cue, note, source);
+}
+
+// Is an effect still running? (sound playing, or too soon after the last fire)
+bool effectBusy(uint32_t now) {
+  if (anyFired && (now - lastAnyFireAt) < QUEUE_MIN_GAP_MS) return true;
+  if (QUEUE_WAIT_FOR_AUDIO && ENABLE_AUDIO && audioReady && audioActive) return true;
+  return false;
+}
+
+// A prop press (already armed-checked). srcId = sender node id.
+void propTrigger(uint8_t cue, uint8_t srcId, const char *source) {
+  if (cue < 1 || cue > MAX_CUES || srcId >= 8) return;
+  uint32_t now = millis();
+  if (everFired[srcId] && (now - lastFireAt[srcId]) < PROP_GAP_MS) {
+    Serial.printf("[%lu] %s ignored (this prop fired %lu ms ago; limit %u ms)\n", now, source, now - lastFireAt[srcId], PROP_GAP_MS);
+    return;
+  }
+  if (effectBusy(now) || queuedCue) {
+    if (queuedCue) {
+      Serial.printf("[%lu] %s ignored (an effect is already queued)\n", now, source);
+      return;
+    }
+    everFired[srcId]  = true;
+    lastFireAt[srcId] = now;
+    queuedCue = cue;
+    queuedAt  = now;
+    snprintf(queuedSrc, sizeof(queuedSrc), "%s [queued]", source);
+    Serial.printf("[%lu] %s QUEUED: fires when the running effect finishes\n", now, source);
+    return;
+  }
+  everFired[srcId]  = true;
+  lastFireAt[srcId] = now;
+  doFire(cue, source);
+}
+
+// The panel GO button (already armed-checked): fires at once, max every GO_GAP_MS.
+void goTrigger() {
+  uint32_t now = millis();
+  if (anyFired && (now - lastAnyFireAt) < GO_GAP_MS) {
+    Serial.printf("[%lu] GO ignored (a cue fired %lu ms ago; limit %u ms)\n", now, now - lastAnyFireAt, GO_GAP_MS);
+    return;
+  }
+  doFire(1, "panel GO");
+}
+
+// Called every loop: fire the queued effect once the running one is done.
+void serviceQueue() {
+  if (!queuedCue) return;
+  uint32_t now = millis();
+  if (!isArmed()) {
+    Serial.printf("[%lu] queued effect cancelled (DISARMED)\n", now);
+    queuedCue = 0;
+    return;
+  }
+  bool waitedTooLong = (now - queuedAt) >= QUEUE_MAX_WAIT_MS;
+  if (effectBusy(now) && !waitedTooLong) return;
+  uint8_t cue = queuedCue;
+  queuedCue = 0;
+  doFire(cue, queuedSrc);
 }
 
 void handlePacket(uint16_t sender, const Packet &p, int16_t rssi) {
@@ -263,7 +322,7 @@ void handlePacket(uint16_t sender, const Packet &p, int16_t rssi) {
   bool armed = isArmed();
   if (armed) {
     char src[32]; snprintf(src, sizeof(src), "PROP %u (node %u, RSSI %d)", sender == PROP2_NODE ? 2 : 1, sender, rssi);
-    fireCue(p.cue, (uint8_t)sender, src);
+    propTrigger(p.cue, (uint8_t)sender, src);
   } else {
     // rate-limit the disarmed test flash
     if (now - lastDisarmedFlash >= DISARMED_FLASH_GAP_MS) {
@@ -390,10 +449,12 @@ void loop() {
     if (ok) handlePacket(sender, p, rssi);
   }
 
-  // Operator backup GO button (always live)
+  serviceQueue();
+
+  // Operator backup GO button (armed only)
   bool g = digitalRead(GO_PIN);
   if (g == LOW && lastGo == HIGH) {
-    if (isArmed()) fireCue(1, SRC_GO, "panel GO");       // fireCue enforces the lockouts
+    if (isArmed()) goTrigger();                          // max once per GO_GAP_MS
     else {
       if (millis() - lastDisarmedFlash >= DISARMED_FLASH_GAP_MS) {
         lastDisarmedFlash = millis();
@@ -575,6 +636,7 @@ void startCue(uint8_t cue) {
 void loop1() {
   if (!audioReady) {                         // no audio: just keep the request counters in step
     for (int c = 1; c <= MAX_CUES; c++) cueDone[c] = cueReq[c];
+    audioActive = false;
     delay(5);
     return;
   }
@@ -600,6 +662,7 @@ void loop1() {
 
   bool active = false;
   for (int i = 0; i < MAX_VOICES; i++) if (voices[i].bytesLeft) active = true;
+  if (!anyCuePending()) audioActive = active;         // tell core 0 (for the queue)
   if (!active) {
     // Idle: keep clocking silence so the next cue starts instantly.
     for (int i = 0; i < 64; i++) i2s.write16(0, 0);
