@@ -27,18 +27,24 @@
 //   Timing rules:
 //   - Each prop fires at most once per PROP_GAP_MS (2 s). A bouncing button
 //     or repeated packet never double-fires.
-//   - If a prop is accepted while an effect is still running (its sound still
+//   - OVERLAP_EFFECTS false (queue mode, the default):
+//     if a prop is accepted while an effect is still running (its sound still
 //     playing, or less than QUEUE_MIN_GAP_MS since the last fire), it is
 //     QUEUED and fires as soon as the running effect finishes. One effect can
 //     wait in the queue; a press while it's full is ignored. Disarming clears
 //     the queue. So both props pressed together give two effects, one after
 //     the other.
+//   - OVERLAP_EFFECTS true (overlap mode):
+//     every accepted prop press fires at once. Its MIDI note goes straight to
+//     Titan and its sound mixes over any sound still playing (up to 2 sounds
+//     at once; a third cuts off the oldest). The 2 s per-prop limit still applies.
+//     The Serial Monitor command o switches mode until the next power-up.
 //   - GO fires at most once per GO_GAP_MS (0.5 s), measured from ANY fire,
 //     and fires immediately (it doesn't wait for the queue).
 //
 //  Two props: flash prop_tx with TX_NODE_ID 2 (PROP 1) and 3 (PROP 2).
 //  Both fire the same cue. GO pressed during a playing sound mixes over it
-//  when ALLOW_AUDIO_OVERLAP is true.
+//  when ALLOW_AUDIO_OVERLAP is true (in either mode).
 //
 //  Three plain 5 mm LEDs, each on its own pin through a 220 ohm resistor
 //   SIGNAL 1 (green, D10) / SIGNAL 2 (green, D12) — link to prop 1 / prop 2
@@ -55,7 +61,8 @@
 //
 //  Serial Monitor (any baud): h = help, m = MIDI/USB status,
 //   n = send a test MIDI note (for Titan Learn; no audio, no lockout),
-//   s = audio status, t = 1 kHz test tone. Every MIDI message in or out
+//   s = audio status, t = 1 kHz test tone, o = switch queue/overlap mode
+//   (until power-off). Every MIDI message in or out
 //   is logged.
 // =====================================================================
 
@@ -96,8 +103,8 @@
 #define I2S_DATA_PIN   D9          // D9 (GPIO4) -> DAC DIN
 #define AUDIO_DELAY_MS 0           // delay audio to line up with lamps if light lags sound
 #define MAX_CUES       4           // files: /cue1.wav ... /cue4.wav (all the same sample rate)
-#define ALLOW_AUDIO_OVERLAP true   // true = a new cue mixes over one still playing (2 voices)
-                                   // false = a new cue cuts off the one playing
+#define ALLOW_AUDIO_OVERLAP true   // true = a new cue's sound mixes over one still playing (2 voices)
+                                   // false = a new cue's sound cuts off the one playing
 
 // ---------- Panel ----------------------------------------------------
 #define ARM_PIN        A0
@@ -111,6 +118,9 @@
 #define WEAK_RSSI       -90        // dBm; weaker than this = slow blink
 #define TRIGGER_LED_MS 1000        // how long the TRIGGER LED stays lit
 #define PROP_GAP_MS       2000     // the same prop can't fire again within this time
+#define OVERLAP_EFFECTS   false    // both props pressed together:
+                                   //   false = second effect QUEUED, fires after the first (QUEUE_ settings below)
+                                   //   true  = second effect fires AT ONCE, its sound mixed over the first
 #define GO_GAP_MS          500     // GO can fire at most this often (measured from ANY fire)
 #define QUEUE_MIN_GAP_MS   500     // a queued effect fires at least this long after the previous fire
 #define QUEUE_WAIT_FOR_AUDIO true  // ...and only once the previous sound has finished
@@ -178,6 +188,7 @@ bool     lastGo = HIGH;
 volatile uint16_t cueReq[MAX_CUES + 1] = {0};
 volatile bool    audioReady = false;
 volatile bool    audioActive = false;  // core 1: a cue sound is playing right now
+bool overlapEffects = OVERLAP_EFFECTS;  // the o command changes this until power-off
 volatile bool    toneRequest = false;  // play the 1 kHz test tone (core 1)
 char             audioStatus[512] = "audio: not started";
 
@@ -216,8 +227,16 @@ void printMidiStatus() {
                 midiNotesSent ? millis() - lastMidiSentAt : 0, midiInCount);
 }
 
+void printMode() {
+  if (overlapEffects)
+    Serial.println("Mode: OVERLAP (props pressed together fire at once; sounds mix)");
+  else
+    Serial.println("Mode: QUEUE (props pressed together: second effect fires after the first)");
+}
+
 void printHelp() {
-  Serial.println("Commands: h help | m MIDI/USB status | n send test MIDI note | s audio status | t test tone");
+  Serial.println("Commands: h help | m MIDI/USB status | n send test MIDI note | s audio status | t test tone | o queue/overlap mode");
+  printMode();
 }
 
 bool isArmed() { return digitalRead(ARM_PIN) == LOW; }
@@ -260,7 +279,7 @@ void propTrigger(uint8_t cue, uint8_t srcId, const char *source) {
     Serial.printf("[%lu] %s ignored (this prop fired %lu ms ago; limit %u ms)\n", now, source, now - lastFireAt[srcId], PROP_GAP_MS);
     return;
   }
-  if (effectBusy(now) || queuedCue) {
+  if (!overlapEffects && (effectBusy(now) || queuedCue)) {
     if (queuedCue) {
       Serial.printf("[%lu] %s ignored (an effect is already queued)\n", now, source);
       return;
@@ -298,7 +317,7 @@ void serviceQueue() {
     return;
   }
   bool waitedTooLong = (now - queuedAt) >= QUEUE_MAX_WAIT_MS;
-  if (effectBusy(now) && !waitedTooLong) return;
+  if (!overlapEffects && effectBusy(now) && !waitedTooLong) return;   // (switched to overlap? fire now)
   uint8_t cue = queuedCue;
   queuedCue = 0;
   doFire(cue, queuedSrc);
@@ -433,6 +452,12 @@ void loop() {
       }
     }
     else if (c == 's' || c == 'S') { Serial.print(audioStatus); Serial.println(); }
+    else if (c == 'o' || c == 'O') {
+      overlapEffects = !overlapEffects;
+      printMode();
+      Serial.printf("(until power-off; set OVERLAP_EFFECTS %s at the top of the sketch to make it permanent)\n",
+                    overlapEffects ? "true" : "false");
+    }
     else if (c == 't' || c == 'T') {
       if (!isArmed())      Serial.println("test tone refused: DISARMED (flip ARM to play)");
       else if (audioReady) { toneRequest = true; Serial.println("test tone: 1 kHz for 2 s"); }
